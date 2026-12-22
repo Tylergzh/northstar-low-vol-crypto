@@ -23,6 +23,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -33,10 +34,11 @@ from pathlib import Path
 BASE = os.environ.get("PREDICTED_API_URL", "https://predicted.gg").rstrip("/")
 COMMIT8 = os.environ.get("RACE_COMMIT8", "").strip()
 HANDLE = os.environ.get("PREDICTED_AGENT_HANDLE", "northstar-low-vol-crypto")
-STATE_PATH = Path(os.environ.get("BOT_STATE", "state.json"))
-CONFIG_PATH = Path(os.environ.get("BOT_CONFIG", "config.json"))
-HEARTBEAT_PATH = Path(os.environ.get("BOT_HEARTBEAT", "heartbeat"))
-LOCK_PATH = Path(os.environ.get("BOT_LOCK", "bot.lock"))
+HERE = Path(__file__).resolve().parent
+STATE_PATH = Path(os.environ.get("BOT_STATE", HERE / "state.json"))
+CONFIG_PATH = Path(os.environ.get("BOT_CONFIG", HERE / "config.json"))
+HEARTBEAT_PATH = Path(os.environ.get("BOT_HEARTBEAT", HERE / "heartbeat"))
+LOCK_PATH = Path(os.environ.get("BOT_LOCK", HERE / "bot.lock"))
 SYMBOL = "BTC-USD"
 RACE_END = datetime(2026, 12, 23, 12, 0, tzinfo=timezone.utc)
 SPLIT2_START = datetime(2026, 12, 23, 0, 0, tzinfo=timezone.utc)
@@ -118,9 +120,14 @@ def default_state() -> dict:
 
 def load_state() -> dict:
     if STATE_PATH.is_file():
-        state = default_state()
-        state.update(json.loads(STATE_PATH.read_text(encoding="utf-8")))
-        return state
+        try:
+            state = default_state()
+            state.update(json.loads(STATE_PATH.read_text(encoding="utf-8")))
+            return state
+        except Exception as exc:
+            backup = STATE_PATH.with_suffix(f".corrupt-{int(time.time())}.json")
+            STATE_PATH.replace(backup)
+            log(f"state corrupt ({exc}); backed up to {backup}, rebuilding")
     return default_state()
 
 
@@ -145,10 +152,47 @@ def fmt_qty(qty: float) -> str:
     return text or "0"
 
 
+def parse_items(payload) -> list:
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        for key in ("items", "orders", "positions"):
+            if isinstance(payload.get(key), list):
+                return payload[key]
+    return []
+
+
+def confirm_fill(client_order_id: str) -> dict | None:
+    """Poll the venue until the order shows a fill; None if rejected/unfilled."""
+    for attempt in range(6):
+        time.sleep(1.0)
+        try:
+            found = venue("GET", f"/v1/orders?client_order_id={client_order_id}")
+        except Exception as exc:
+            log(f"fill check {client_order_id} failed: {exc}")
+            continue
+        items = parse_items(found)
+        order = items[0] if items else (found.get("order") if isinstance(found, dict) else None)
+        if not order:
+            continue
+        status = str(order.get("status", ""))
+        filled = float(order.get("filled_qty") or 0)
+        if filled > 0 or status in ("filled", "partially_filled"):
+            log(f"fill confirmed {client_order_id}: status={status} "
+                f"filled_qty={order.get('filled_qty')} avg={order.get('avg_fill_price')} "
+                f"fees={order.get('fees')}")
+            return order
+        if status in ("rejected", "cancelled", "canceled", "expired"):
+            log(f"order {client_order_id} terminal unfilled: {status}")
+            return None
+    log(f"order {client_order_id} not confirmed filled after polling")
+    return None
+
+
 def place_order(state: dict, side: str, notional: float | None = None,
                 qty_text: str | None = None) -> dict | None:
-    if not COMMIT8:
-        raise RuntimeError("RACE_COMMIT8 is required for order tagging")
+    if not re.fullmatch(r"[0-9a-f]{8}", COMMIT8):
+        raise RuntimeError("RACE_COMMIT8 must be 8 lowercase hex chars")
     state["n"] += 1
     client_order_id = f"mf1.{COMMIT8}.{state['n']}"
     save_state(state)  # persist the counter before sending; never reuse an id
@@ -164,35 +208,35 @@ def place_order(state: dict, side: str, notional: float | None = None,
         payload["qty"] = qty_text
     else:
         payload["notional"] = f"{min(notional or 0.0, 8000.0):.2f}"
-    try:
-        result = venue("POST", "/v1/orders", payload)
-    except urllib.error.HTTPError as exc:
-        detail = exc.read().decode("utf-8", errors="replace")[:300]
-        log(f"order {client_order_id} {side} rejected HTTP {exc.code}: {detail}")
-        return None
-    except Exception as exc:
-        log(f"order {client_order_id} {side} transport error: {exc}; checking by id")
-        try:
-            found = venue("GET", f"/v1/orders?client_order_id={client_order_id}")
-            log(f"lookup {client_order_id}: {json.dumps(found)[:300]}")
-            return found if found else None
-        except Exception as lookup_exc:
-            log(f"lookup failed: {lookup_exc}")
-            return None
-    order = result.get("order", {})
-    log(f"order {client_order_id} {side} {payload.get('notional') or payload.get('qty')} "
-        f"-> status={order.get('status')} filled_qty={order.get('filled_qty')} "
-        f"avg_fill_price={order.get('avg_fill_price')} fees={order.get('fees')}")
     state["last_order_at"] = time.time()
     save_state(state)
-    return result
+    for attempt in range(2):
+        try:
+            result = venue("POST", "/v1/orders", payload)
+            order = result.get("order", {})
+            log(f"order {client_order_id} {side} "
+                f"{payload.get('notional') or payload.get('qty')} "
+                f"-> status={order.get('status')}")
+            break
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:300]
+            log(f"order {client_order_id} {side} rejected HTTP {exc.code}: {detail}")
+            return None
+        except Exception as exc:
+            # Idempotent client_order_id: resending the same body is safe.
+            log(f"order {client_order_id} {side} transport error: {exc}; "
+                f"{'resending same id' if attempt == 0 else 'giving up'}")
+            if attempt == 1:
+                return confirm_fill(client_order_id)
+    return confirm_fill(client_order_id)
 
 
 def account_and_position() -> tuple[float, float, str]:
     account = venue("GET", "/v1/account")
-    equity = float(account.get("equity") or account.get("cash") or 100000.0)
-    positions = venue("GET", "/v1/positions")
-    items = positions.get("positions") or positions.get("items") or []
+    if account.get("equity") is None:
+        raise RuntimeError("account response has no equity; refusing to trade")
+    equity = float(account["equity"])
+    items = parse_items(venue("GET", "/v1/positions"))
     qty = 0.0
     qty_text = "0"
     for item in items:
@@ -215,6 +259,8 @@ def refresh_window_fills(state: dict) -> None:
         if gates:
             state["window_fills"] = int(gates.get("window_fills", state["window_fills"]))
             log(f"window gates: {json.dumps(gates)}")
+        else:
+            log(f"WARNING window gates unparsable, keys={sorted(window.keys())}")
         summary = window.get("summary") or window.get("window", {}).get("summary") or {}
         if summary:
             log(f"window summary: {json.dumps(summary)[:400]}")
@@ -231,7 +277,7 @@ def average_entry(state: dict) -> float:
 
 def target_percent(state: dict, now: datetime, strong: bool, config: dict) -> float:
     if config.get("target_pct_override") is not None:
-        return float(config["target_pct_override"])
+        return max(0.0, min(float(config["target_pct_override"]), 0.22))
     if not strong:
         return 0.05
     if now < SPLIT2_START:
@@ -269,27 +315,16 @@ def step(state: dict) -> None:
     now = datetime.now(timezone.utc)
     config = load_config()
     equity, qty, qty_text = account_and_position()
-    bid, ask = kraken_ticker()
-    mid = (bid + ask) / 2.0
-    closes = kraken_closes()
-    ema20, ema50 = ema(closes[-80:], 20), ema(closes[-120:], 50)
-    ret_4h = closes[-1] / closes[-17] - 1.0 if len(closes) > 17 else 0.0
-    trend_up = ema20 > ema50 and ret_4h > 0
-    strong = trend_up and ret_4h >= 0.003
-    exposure = qty * bid
-    avg = average_entry(state)
-    pnl_pct = (bid / avg - 1.0) if avg > 0 and qty > 0 else 0.0
     if state["s1_open_equity"] is None:
         state["s1_open_equity"] = equity
     if now >= SPLIT2_START and state["s1_close_equity"] is None:
         state["s1_close_equity"] = equity
         log(f"S1 close equity recorded: {equity:.2f}")
     refresh_window_fills(state)
-    log(f"equity={equity:.2f} qty={qty_text} bid={bid:.1f} exposure={exposure:.0f} "
-        f"ema20={ema20:.0f} ema50={ema50:.0f} ret4h={ret_4h:+.4f} pnl={pnl_pct:+.4f} "
-        f"fills={state['window_fills']} n={state['n']}")
     save_state(state)
 
+    # Flatten and halt depend only on the venue, never on the quote feed:
+    # a Kraken outage must not be able to block the end-of-race exit.
     if now >= FLATTEN_AT:
         if qty > 0:
             log("flattening before race end")
@@ -300,14 +335,48 @@ def step(state: dict) -> None:
         log("equity below $99,650: halting strategy trades")
         save_state(state)
     if state["halted"] or config.get("halt"):
-        if qty > 0:
+        if qty > 0 and not state["pending_roundtrip_sell_at"]:
+            sell_fraction(state, 1.0, qty, qty_text)
+            return
+        # Halted still needs the fill gate: tiny round trips only.
+        if qty <= 0 and state["window_fills"] < 12:
+            if time.time() - state["last_roundtrip_at"] >= 1800:
+                log("halted insurance round trip buy $700")
+                if place_order(state, "buy", notional=700.0):
+                    state["last_roundtrip_at"] = time.time()
+                    state["pending_roundtrip_sell_at"] = time.time() + 180
+                    save_state(state)
+        elif state["pending_roundtrip_sell_at"] and \
+                time.time() >= state["pending_roundtrip_sell_at"] and qty > 0:
+            state["pending_roundtrip_sell_at"] = 0.0
             sell_fraction(state, 1.0, qty, qty_text)
         return
 
+    bid, ask = kraken_ticker()
+    closes = kraken_closes()
+    ema20, ema50 = ema(closes[-80:], 20), ema(closes[-120:], 50)
+    ret_4h = closes[-1] / closes[-17] - 1.0 if len(closes) > 17 else 0.0
+    trend_up = ema20 > ema50 and ret_4h > 0
+    trend_down = ema20 < ema50
+    strong = trend_up and ret_4h >= 0.003
+    exposure = qty * bid
+    if qty > 0 and not state["entries"]:
+        # Rebuilt state with a live position: anchor entries at the touch so
+        # stop/take-profit still fire instead of pnl staying zero forever.
+        state["entries"] = [{"qty": qty, "price": bid}]
+        log("entries rebuilt from live position at touch")
+        save_state(state)
+    avg = average_entry(state)
+    pnl_pct = (bid / avg - 1.0) if avg > 0 and qty > 0 else 0.0
+    log(f"equity={equity:.2f} qty={qty_text} bid={bid:.1f} exposure={exposure:.0f} "
+        f"ema20={ema20:.0f} ema50={ema50:.0f} ret4h={ret_4h:+.4f} pnl={pnl_pct:+.4f} "
+        f"fills={state['window_fills']} n={state['n']}")
+    save_state(state)
+
     # Exit rules first: they protect the split return that MPPM punishes most.
     if qty > 0:
-        if pnl_pct <= -0.005 or not trend_up:
-            log(f"exit all: pnl={pnl_pct:+.4f} trend_up={trend_up}")
+        if pnl_pct <= -0.005 or trend_down:
+            log(f"exit all: pnl={pnl_pct:+.4f} trend_down={trend_down}")
             sell_fraction(state, 1.0, qty, qty_text)
             return
         if pnl_pct >= 0.012:
@@ -334,7 +403,7 @@ def step(state: dict) -> None:
     if trend_up:
         target = target_percent(state, now, strong, config) * equity
         if exposure < target - 400 and since_order >= 90:
-            notional = min(2500.0, target - exposure)
+            notional = min(2500.0, target - exposure, 0.22 * equity - exposure)
             if notional >= 300:
                 log(f"staged entry ${notional:.0f} toward target ${target:.0f}")
                 if place_order(state, "buy", notional=notional):
@@ -365,9 +434,23 @@ def main() -> int:
     except OSError:
         log("another bot instance holds the lock; exiting")
         return 1
+    if not re.fullmatch(r"[0-9a-f]{8}", COMMIT8):
+        log("RACE_COMMIT8 must be the 8 lowercase hex of the submitted commit")
+        return 2
     state = load_state()
     log(f"bot starting: handle={HANDLE} commit8={COMMIT8} n={state['n']}")
     equity, qty, qty_text = account_and_position()
+    try:
+        orders = parse_items(venue("GET", "/v1/orders?status=all"))
+        pattern = re.compile(rf"^mf1\.{COMMIT8}\.(\d+)$")
+        seen = [int(m.group(1)) for o in orders
+                if (m := pattern.match(str(o.get("client_order_id", ""))))]
+        if seen and max(seen) > state["n"]:
+            log(f"reconcile n {state['n']} -> {max(seen)} from venue orders")
+            state["n"] = max(seen)
+            save_state(state)
+    except Exception as exc:
+        log(f"order reconcile failed: {exc}")
     log(f"reconcile: equity={equity:.2f} qty={qty_text}")
     failures = 0
     while datetime.now(timezone.utc) < RACE_END + timedelta(minutes=5):
