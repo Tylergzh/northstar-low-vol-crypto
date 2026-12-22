@@ -1,0 +1,9 @@
+.env
+*.key
+agent-secret.json
+state.json
+state.tmp
+config.json
+heartbeat
+bot.lock
+__pycache__/
